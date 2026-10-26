@@ -1,7 +1,7 @@
 import logging
 from django.utils import timezone
 from django.core.mail import EmailMultiAlternatives
-from django.core.mail.backends.smtp import EmailBackend
+from accounts.email_backend import SubscriptionEmailBackend as EmailBackend, filter_subscribed_recipients
 from admin_panel.models import ClientSmtpConfig
 from project835.field_crypto import decrypt_smtp_password
 from accounts.models import User
@@ -257,7 +257,7 @@ def send_batch_validation_refusal_notice(
 
 def get_client_users(client):
     """Return a list of user emails belonging to the client."""
-    users = User.objects.filter(client=client, is_active=True)
+    users = User.objects.filter(client=client, is_active=True, email_subscription=True)
     return [u.email for u in users if u.email]
 
 def get_client_email_backend(client_smtp_config):
@@ -288,6 +288,11 @@ def send_client_email(client, subject, html_content, to_emails=None):
     Sends an email using the client's configured SMTP settings,
     or falls back to the default config if 'use_default' is enabled or client has no config.
     """
+    if to_emails is None:
+        to_emails = get_client_users(client) if client else []
+    to_emails = filter_subscribed_recipients(to_emails)
+    if not to_emails:
+        return False
     config = None
     if client:
         try:
@@ -303,16 +308,6 @@ def send_client_email(client, subject, html_content, to_emails=None):
         logger.warning(f"Cannot send email: No SMTP configuration found (client: {client.name if client else 'None'}).")
         return False
         
-    if not to_emails:
-        if client:
-            to_emails = get_client_users(client)
-        else:
-            to_emails = []
-            
-    if not to_emails:
-        logger.warning("Cannot send email: No recipients specified.")
-        return False
-
     html_content = build_onesmarter_email(subject, html_content, client=client)
         
     try:
@@ -339,8 +334,7 @@ def send_client_email(client, subject, html_content, to_emails=None):
             connection=backend
         )
         msg.attach_alternative(html_content, "text/html")
-        msg.send()
-        return True
+        return bool(msg.send())
     except Exception as e:
         logger.error(f"Failed to send email: {e}")
         return False

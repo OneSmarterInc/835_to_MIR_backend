@@ -575,6 +575,7 @@ def api_admin_access_info(request):
         staff_list.append({
             "id": u.id,
             "person": u.name or u.email.split("@")[0],
+            "email_subscription": u.email_subscription,
             "email": u.email,
             "mobile": u.mobile or "—",
             "role": "Super Admin" if u.is_superuser else ("Admin" if u.is_staff else (u.get_client_role_display())),
@@ -829,6 +830,12 @@ def api_admin_update_user(request, user_id):
     except Exception:
         data = request.POST
 
+    from accounts.account_updates import validate_account_update
+    try:
+        validate_account_update(data, user_obj)
+    except ValueError as exc:
+        return JsonResponse({"success": False, "error": str(exc)}, status=400)
+
     requested_role = (data.get("role") or "").strip()
     if requested_role and requested_role not in {"User", "Client Admin", "Client User", "Demo", "Admin", "Super Admin"}:
         return JsonResponse({"success": False, "error": "Invalid role."}, status=400)
@@ -852,7 +859,7 @@ def api_admin_update_user(request, user_id):
     if "email" in data and data["email"].strip().lower():
         email = data["email"].strip().lower()
         if email != user_obj.email:
-            if User.objects.filter(email=email).exists():
+            if User.objects.filter(email__iexact=email).exclude(pk=user_obj.pk).exists():
                 return JsonResponse({"success": False, "error": f"Email '{email}' is already registered in the system."}, status=400)
             user_obj.email = email
 
@@ -870,7 +877,7 @@ def api_admin_update_user(request, user_id):
             user_obj.mobile = mobile
 
     if "password" in data and data["password"].strip():
-        user_obj.set_password(data["password"].strip())
+        user_obj.set_password(data["password"])
     if "is_active" in data:
         user_obj.is_active = bool(data["is_active"])
 
@@ -901,7 +908,14 @@ def api_admin_update_user(request, user_id):
         elif not user_obj.client:
             return JsonResponse({"success": False, "error": "Client assignment is required for standard Users."}, status=400)
 
-    user_obj.save()
+    if "email_subscription" in data:
+        user_obj.email_subscription = data["email_subscription"]
+    from django.db import IntegrityError, transaction
+    try:
+        with transaction.atomic():
+            user_obj.save()
+    except IntegrityError:
+        return JsonResponse({"success": False, "error": "Email or mobile is already registered."}, status=400)
 
     return JsonResponse({
         "success": True,

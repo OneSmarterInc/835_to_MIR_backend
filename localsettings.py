@@ -42,6 +42,7 @@ USE_X_FORWARDED_HOST = True
 # Rotate this key only if you re-encrypt all existing rows.
 # ============================================================
 SMTP_FIELD_ENCRYPTION_KEY = os.getenv("SMTP_FIELD_ENCRYPTION_KEY", "").strip()
+EMAIL_BACKEND = "accounts.email_backend.SubscriptionEmailBackend"
 SFTP_FIELD_ENCRYPTION_KEY = os.getenv("SFTP_FIELD_ENCRYPTION_KEY", "").strip()
 # Authentication is valid for one fixed hour. Activity does not silently
 # extend the session; after expiry the user must sign in and verify MFA again.

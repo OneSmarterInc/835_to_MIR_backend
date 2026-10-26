@@ -1123,6 +1123,12 @@ def api_admin_update_user(request, user_id):
     except Exception:
         data = request.POST
 
+    from accounts.account_updates import validate_account_update
+    try:
+        validate_account_update(data, user_obj)
+    except ValueError as exc:
+        return JsonResponse({"success": False, "error": str(exc)}, status=400)
+
     # Permission check: Only Super Admins can edit Admins or Super Admins
     if (user_obj.is_staff or user_obj.is_superuser) and not request.user.is_superuser:
         return JsonResponse({"success": False, "error": "Access Denied: Only Super Admins can update Admin or Super Admin accounts."}, status=403)
@@ -1145,7 +1151,7 @@ def api_admin_update_user(request, user_id):
     if "email" in data and data["email"].strip().lower():
         email = data["email"].strip().lower()
         if email != user_obj.email:
-            if User.objects.filter(email=email).exists():
+            if User.objects.filter(email__iexact=email).exclude(pk=user_obj.pk).exists():
                 return JsonResponse({"success": False, "error": f"Email '{email}' is already registered in the system."}, status=400)
             user_obj.email = email
 
@@ -1161,7 +1167,7 @@ def api_admin_update_user(request, user_id):
                 return JsonResponse({"success": False, "error": f"Mobile '{mobile}' is already registered in the system."}, status=400)
             user_obj.mobile = mobile
     if "password" in data and data["password"].strip():
-        user_obj.set_password(data["password"].strip())
+        user_obj.set_password(data["password"])
     if "is_active" in data:
         user_obj.is_active = bool(data["is_active"])
     
@@ -1184,7 +1190,14 @@ def api_admin_update_user(request, user_id):
         elif not user_obj.client:
             return JsonResponse({"success": False, "error": "Client assignment is required for standard Users."}, status=400)
 
-    user_obj.save()
+    if "email_subscription" in data:
+        user_obj.email_subscription = data["email_subscription"]
+    from django.db import IntegrityError, transaction
+    try:
+        with transaction.atomic():
+            user_obj.save()
+    except IntegrityError:
+        return JsonResponse({"success": False, "error": "Email or mobile is already registered."}, status=400)
 
     return JsonResponse({
         "success": True,
@@ -1261,11 +1274,15 @@ def api_admin_reset_password(request, user_id):
     except User.DoesNotExist:
         return JsonResponse({"success": False, "error": "User not found."}, status=404)
         
+    if (user_obj.is_staff or user_obj.is_superuser) and not request.user.is_superuser:
+        return JsonResponse({"success": False, "error": "Only a Super Admin can reset administrative accounts."}, status=403)
+    if not user_obj.email_subscription:
+        return JsonResponse({"success": False, "error": "Email subscription is inactive. Set a password manually or enable email subscription first."}, status=409)
+
     # Generate temporary password
-    import random
     import string
     chars = string.ascii_letters + string.digits
-    temp_pass = "Temp@" + "".join(random.choice(chars) for _ in range(8))
+    temp_pass = "Temp@" + "".join(secrets.choice(chars) for _ in range(8))
     
     user_obj.set_password(temp_pass)
     user_obj.first_login = True
@@ -1282,29 +1299,8 @@ def api_admin_reset_password(request, user_id):
     <p>Sincerely,<br/>OneSmarter Inc, USA</p>
     """
     
-    success = False
-    if user_obj.client:
-        success = send_client_email(user_obj.client, subject, html, to_emails=[user_obj.email])
-    else:
-        # Fall back to default SMTP
-        from admin_panel.models import ClientSmtpConfig
-        default_config = ClientSmtpConfig.objects.filter(client__isnull=True).first()
-        if default_config:
-            try:
-                from admin_panel.email_service import get_client_email_backend
-                backend = get_client_email_backend(default_config)
-                from_email = f"{default_config.sender_name} <{default_config.sender_email}>" if default_config.sender_name else default_config.sender_email
-                from django.core.mail import EmailMultiAlternatives
-                from django.utils.html import strip_tags
-                text_content = strip_tags(html)
-                msg = EmailMultiAlternatives(subject, text_content, from_email, [user_obj.email], connection=backend)
-                msg.attach_alternative(html, "text/html")
-                msg.send()
-                success = True
-            except Exception as e:
-                import logging
-                logging.getLogger(__name__).error(f"Failed to send default reset email: {e}")
-                
+    success = send_client_email(user_obj.client, subject, html, to_emails=[user_obj.email])
+
     return JsonResponse({
         "success": True,
         "message": f"Password reset successfully for {user_obj.email}. Email status: {'Sent' if success else 'Failed to send'}"

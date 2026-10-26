@@ -192,6 +192,7 @@ class UserManager(BaseUserManager):
 
 class User(AbstractBaseUser, PermissionsMixin):
     email = models.EmailField(unique=True)
+    email_subscription = models.BooleanField(default=True)
     name = models.CharField(max_length=150)
     mobile = models.CharField(max_length=20, unique=True)
     client = models.ForeignKey(Client, on_delete=models.SET_NULL, null=True, blank=True, related_name="users")
