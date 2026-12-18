@@ -73,8 +73,7 @@ def recent_sent_claim_history(client, claim_numbers, now=None) -> dict[str, dict
     # matching incoming CLP01 values so short/resolved claim numbers still
     # participate in the four-day duplicate hold.
     rows = (
-        MIRClaim.objects.select_related("mir_file")
-        .annotate(claim_number_key=Trim(Left("claim_control_number", 17)))
+        MIRClaim.objects.annotate(claim_number_key=Trim(Left("claim_control_number", 17)))
         .filter(
             mir_file__client=client,
             mir_file__status="PUSHED",
@@ -82,14 +81,15 @@ def recent_sent_claim_history(client, claim_numbers, now=None) -> dict[str, dict
             claim_number_key__in=wanted,
         )
         .order_by("-mir_file__updated_at")
+        # Do not repeat the full stored MIR payload for every matching claim.
+        .values_list("claim_control_number", "mir_file__updated_at", "mir_file__mir_filename", "mir_file_id")
     )
 
     result: dict[str, dict] = {}
-    for row in rows.iterator(chunk_size=1000):
-        claim_number = mir_claim_number(row.claim_control_number)
+    for control_number, sent_at, mir_filename, mir_id in rows.iterator(chunk_size=1000):
+        claim_number = mir_claim_number(control_number)
         if claim_number in result:
             continue
-        sent_at = row.mir_file.updated_at
         eligible_send_at = duplicate_eligible_send_at(sent_at)
         if eligible_send_at <= now:
             continue
@@ -97,8 +97,8 @@ def recent_sent_claim_history(client, claim_numbers, now=None) -> dict[str, dict
             "claim_number": claim_number,
             "previous_sent_at": sent_at,
             "eligible_send_at": eligible_send_at,
-            "previous_mir_filename": row.mir_file.mir_filename,
-            "previous_mir_id": str(row.mir_file_id),
+            "previous_mir_filename": mir_filename,
+            "previous_mir_id": str(mir_id),
         }
         if len(result) == len(wanted):
             break
@@ -169,7 +169,9 @@ def _reschedule_pending_duplicates_bulk(client, claim_numbers, sent_at, mir_file
     from .models import EDI835File
 
     eligible = duplicate_eligible_send_at(sent_at)
-    for source in EDI835File.objects.filter(client=client, held_claims_count__gt=0).iterator(chunk_size=100):
+    # Preserve metadata used by save signals, but do not load the raw 835.
+    sources = EDI835File.objects.filter(client=client, held_claims_count__gt=0).defer("input_file_content")
+    for source in sources.iterator(chunk_size=100):
         findings = list(source.conversion_findings or [])
         changed = False
         for finding in findings:
@@ -247,7 +249,7 @@ def _mark_release_attempt(source_id, claim_index, *, status, now, error="", mir_
     from .models import EDI835File
 
     with transaction.atomic():
-        source = EDI835File.objects.select_for_update().get(id=source_id)
+        source = EDI835File.objects.select_for_update().defer("input_file_content").get(id=source_id)
         findings = list(source.conversion_findings or [])
         targets = [
             finding for finding in findings
@@ -282,9 +284,12 @@ def _candidate_rows(now, limit=None):
     candidates = []
     scan_target = max(limit * 4, limit) if limit else None
     sources = (
-        EDI835File.objects.select_related("client")
-        .filter(held_claims_count__gt=0)
+        EDI835File.objects.filter(held_claims_count__gt=0)
         .exclude(conversion_findings=[])
+        # Match the previous nonempty-content check without fetching 835 text.
+        # Actual release still loads and parses the complete original content.
+        .exclude(input_file_content="")
+        .only("id", "client_id", "conversion_findings")
         .order_by("uploaded_at")
     )
     for source in sources.iterator(chunk_size=100):
@@ -311,7 +316,7 @@ def _candidate_rows(now, limit=None):
                 continue
             claim_index = str(finding.get("claim_index") or "").strip()
             claim_number = str(finding.get("claim_number") or "").strip()
-            if not claim_index or not claim_number or not source.input_file_content:
+            if not claim_index or not claim_number:
                 continue
             candidates.append({
                 "source_id": str(source.id),

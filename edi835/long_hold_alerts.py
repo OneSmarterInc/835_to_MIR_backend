@@ -168,6 +168,7 @@ def mark_nonduplicate_holds_resolved_by_push(mir_file) -> int:
     sources = (
         EDI835File.objects.filter(client=client, held_claims_count__gt=0)
         .exclude(conversion_findings=[])
+        .only("id", "processing_completed_at", "uploaded_at")
         .order_by("uploaded_at")
     )
     if source_835 is not None:
@@ -178,7 +179,7 @@ def mark_nonduplicate_holds_resolved_by_push(mir_file) -> int:
         if held_since and resolved_at <= held_since:
             continue
         with transaction.atomic():
-            locked = EDI835File.objects.select_for_update().get(id=source.id)
+            locked = EDI835File.objects.select_for_update().defer("input_file_content").get(id=source.id)
             resolved += _mark_source_claims_resolved(
                 locked,
                 claim_numbers,
@@ -200,15 +201,22 @@ def _resolve_from_pushed_history(source, by_claim, held_since, now) -> set[str]:
 
     rows = (
         MIRClaim.objects.select_related("mir_file", "mir_file__source_835")
+        # Only the original filename and MIR send metadata are needed here;
+        # the join must not transfer the full 835 and MIR for every claim.
+        .only(
+            "claim_control_number", "mir_file_id", "mir_file__updated_at",
+            "mir_file__mir_filename", "mir_file__source_835_id",
+            "mir_file__source_835__original_filename",
+        )
         .annotate(claim_number_key=Trim(Left("claim_control_number", 17)))
         .filter(
-            mir_file__client=source.client,
+            mir_file__client_id=source.client_id,
             mir_file__status="PUSHED",
             mir_file__updated_at__gt=held_since,
             mir_file__updated_at__lte=now,
             claim_number_key__in=claim_numbers,
         )
-        .exclude(mir_file__source_835=source)
+        .exclude(mir_file__source_835_id=source.id)
         .order_by("mir_file__updated_at")
     )
 
@@ -222,7 +230,7 @@ def _resolve_from_pushed_history(source, by_claim, held_since, now) -> set[str]:
         return set()
 
     with transaction.atomic():
-        locked = EDI835File.objects.select_for_update().get(id=source.id)
+        locked = EDI835File.objects.select_for_update().defer("input_file_content").get(id=source.id)
         for claim_number, mir_file in resolved_by_claim.items():
             _mark_source_claims_resolved(
                 locked,
@@ -241,6 +249,7 @@ def _collect_overdue(now):
 
     sources = (
         EDI835File.objects.select_related("client")
+        .defer("input_file_content")
         .filter(held_claims_count__gt=0, uploaded_at__lt=oldest_allowed)
         .exclude(conversion_findings=[])
         .order_by("uploaded_at")
@@ -372,7 +381,7 @@ def _mark_alerted(items, sent_at) -> None:
 
     for source_id, keys in by_source.items():
         with transaction.atomic():
-            source = EDI835File.objects.select_for_update().get(id=source_id)
+            source = EDI835File.objects.select_for_update().defer("input_file_content").get(id=source_id)
             findings = list(source.conversion_findings or [])
             changed = False
             for key in keys:
