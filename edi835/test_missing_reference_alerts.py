@@ -1,11 +1,14 @@
 from datetime import datetime, timedelta, timezone as dt_timezone
 from unittest.mock import patch
 
+from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 
 from accounts.models import Client
 from edi835.alert_models import ClaimAlertEmail
 from edi835.missing_reference_alerts import (
+    _collect_due_missing,
     missing_reference_eligible_at,
     send_missing_reference_alerts,
 )
@@ -28,16 +31,17 @@ class MissingReferenceAlertTests(TestCase):
             email="operations@example.com",
         )
 
-    def _pushed_claim(self, claim_number, sent_at):
+    def _pushed_claim(self, claim_number, sent_at, *, client=None):
+        client = client or self.client_record
         source = EDI835File.objects.create(
-            client=self.client_record,
+            client=client,
             original_filename=f"{claim_number}.835",
             stored_filename=f"{claim_number}.835",
             status="ARCHIVED",
         )
         mir = MIRFile.objects.create(
             source_835=source,
-            client=self.client_record,
+            client=client,
             mir_filename=f"{claim_number}.MIR",
             file_content="test",
             file_hash=(claim_number.lower() + "0" * 64)[:64],
@@ -156,3 +160,64 @@ class MissingReferenceAlertTests(TestCase):
         self.assertEqual(third["emails_sent"], 0)
         self.assertEqual(send_email.call_count, 2)
         self.assertEqual(ClaimAlertEmail.objects.filter(category="MISSING_REFERENCE", status="SENT").count(), 2)
+
+
+    def test_alert_scan_never_selects_mir_payload_or_claim_segments(self):
+        sent_at = datetime(2026, 9, 13, 8, 23, 55, tzinfo=dt_timezone.utc)
+        now = datetime(2026, 9, 20, 21, 30, tzinfo=dt_timezone.utc)
+        mir = self._pushed_claim("MATCH000", sent_at)
+        # Multiple claims pointing to one large synthetic file reproduce the
+        # repeated-payload query without involving any real EDI or MIR data.
+        MIRFile.objects.filter(pk=mir.pk).update(file_content="X" * (512 * 1024))
+        MIRClaim.objects.bulk_create([
+            MIRClaim(mir_file=mir, claim_sequence=i + 1,
+                     claim_control_number=f"{f'MATCH{i:03d}':<17}REF001",
+                     header_raw="H" * 334, segment_data={"synthetic": "metadata"})
+            for i in range(1, 21)
+        ])
+        self._add_837("MATCH000")
+        self._add_recon("MATCH000")
+        with CaptureQueriesContext(connection) as queries:
+            grouped = _collect_due_missing(now)
+            items = grouped[str(self.client_record.id)]
+            self.assertEqual(len(items), 20)
+            self.assertEqual(items[0]["claim_number"], "MATCH001")
+            self.assertEqual(items[-1]["claim_number"], "MATCH020")
+            self.assertEqual(items[0]["client"].email, self.client_record.email)
+            self.assertEqual(items[0]["mir_filename"], mir.mir_filename)
+            self.assertEqual(items[0]["missing_in"], ["837", "RECON"])
+        selects = [q["sql"].upper() for q in queries.captured_queries
+                   if q["sql"].lstrip().upper().startswith("SELECT")]
+        # One MIR scan and two reference lookups; no per-claim deferred fetches.
+        self.assertEqual(len(selects), 3)
+        for sql in selects:
+            projection = sql.split(" FROM ", 1)[0]
+            for column in ('"FILE_CONTENT"', '"HEADER_RAW"', '"SEGMENT_DATA"'):
+                self.assertNotIn(column, projection, sql)
+
+    def test_same_normalized_claim_is_anchored_to_first_send_per_client(self):
+        sent_at = datetime(2026, 9, 12, 8, 0, tzinfo=dt_timezone.utc)
+        now = datetime(2026, 9, 21, 21, 30, tzinfo=dt_timezone.utc)
+        first = self._pushed_claim("ABC-001", sent_at)
+        self._pushed_claim("ABC001", sent_at + timedelta(days=1))
+        other = Client.objects.create(name="Other tenant", client_code="OTHER-REF-ALERT",
+                                      email="other@example.com")
+        second_client_mir = self._pushed_claim("ABC001", sent_at, client=other)
+        self._add_837("ABC001")
+        self._add_recon("ABC001")
+        grouped = _collect_due_missing(now)
+        # Reference evidence for the first client cannot clear the other tenant.
+        self.assertNotIn(str(self.client_record.id), grouped)
+        self.assertEqual(len(grouped[str(other.id)]), 1)
+        self.assertEqual(grouped[str(other.id)][0]["mir_filename"], second_client_mir.mir_filename)
+        self.assertEqual(grouped[str(other.id)][0]["missing_in"], ["837", "RECON"])
+        # Removing one kind of evidence restores the earliest original send,
+        # not a later retransmission or a canonicalized replacement filename.
+        RECONClaim.objects.filter(client=self.client_record).delete()
+        grouped = _collect_due_missing(now)
+        own = grouped[str(self.client_record.id)]
+        self.assertEqual(len(own), 1)
+        self.assertEqual(own[0]["claim_number"], "ABC-001")
+        self.assertEqual(own[0]["sent_at"], sent_at)
+        self.assertEqual(own[0]["mir_filename"], first.mir_filename)
+        self.assertEqual(own[0]["missing_in"], ["RECON"])

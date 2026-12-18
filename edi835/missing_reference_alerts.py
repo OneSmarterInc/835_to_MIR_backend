@@ -85,6 +85,13 @@ def _collect_due_missing(now):
 
     rows = (
         MIRClaim.objects.select_related("mir_file", "mir_file__client")
+        # The alert needs claim identity and send provenance, not the full
+        # MIR text (which would otherwise be repeated for every joined claim).
+        # Keep the complete client relation for recipient/audit/email handling.
+        .only(
+            "claim_control_number", "mir_file_id", "mir_file__updated_at",
+            "mir_file__mir_filename", "mir_file__client",
+        )
         .filter(
             mir_file__status="PUSHED",
             mir_file__client__isnull=False,
